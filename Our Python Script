@@ -1,0 +1,335 @@
+# ============================================================
+# MATH 331 STOCK RETURN PREDICTION PROJECT (RECURSIVE & FEATURE-RICH)
+# ============================================================
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import matplotlib.pyplot as plt
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+import kagglehub
+
+# --- 1. SETTINGS & PATHS ---
+PROJECT_FOLDER = Path.home() / "OneDrive" / "Desktop" / "DataWrangling" / "MATH 331"
+NETFLIX_PE_FILE = PROJECT_FOLDER / "Netflix Price to Earnings Ratio Data.txt"
+PFIZER_PE_FILE = PROJECT_FOLDER / "Pfizer Price to Earnings Ratio dataset.txt"
+OUTPUT_FOLDER = PROJECT_FOLDER / "test_results"
+OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
+
+TRAIN_END = pd.Timestamp("2012-04-30")
+TEST_START = pd.Timestamp("2017-05-01")
+TEST_END = pd.Timestamp("2022-03-31")
+
+N_SIMULATIONS = 10000
+RANDOM_SEED = 331
+
+# --- 2. DOWNLOAD & LOAD DAILY DATA ---
+print("Downloading datasets via kagglehub...")
+netflix_path = kagglehub.dataset_download("adilshamim8/netflix-stock-price-history")
+pfizer_path = kagglehub.dataset_download("varpit94/pfizer-stock-data")
+sp500_path = kagglehub.dataset_download("yash16jr/snp500-dataset")
+
+def load_monthly_close(csv_dir, company_name):
+    csv_file = list(Path(csv_dir).glob("**/*.csv"))[0]
+    df = pd.read_csv(csv_file)
+    df.columns = df.columns.str.strip()
+    
+    date_col = "Date" if "Date" in df.columns else df.columns[0]
+    close_col = "Close" if "Close" in df.columns else "Adj Close"
+    
+    df["Date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True)
+    df["Date"] = df["Date"].dt.tz_localize(None)
+    df = df.dropna(subset=["Date", close_col]).sort_values("Date")
+    
+    monthly = df.set_index("Date")[close_col].resample("ME").last().reset_index()
+    monthly.columns = ["Date", "Close"]
+    monthly["Company"] = company_name
+    return monthly
+
+netflix = load_monthly_close(netflix_path, "Netflix")
+pfizer = load_monthly_close(pfizer_path, "Pfizer")
+sp500 = load_monthly_close(sp500_path, "SP500")
+
+df_all = pd.concat([netflix, pfizer, sp500], ignore_index=True)
+
+# --- 3. LOAD AND CLEAN QUARTERLY P/E DATA (WITH 45-DAY FILING LAG) ---
+def load_safe_pe(filepath):
+    df = pd.read_csv(filepath, sep=None, engine="python", encoding="utf-8-sig")
+    df.columns = df.columns.str.strip()
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df["PE_Ratio"] = pd.to_numeric(df["PE_Ratio"].astype(str).str.replace(r"[$,]", "", regex=True), errors="coerce")
+    
+    df = df.dropna(subset=["Date", "PE_Ratio"])
+    df.loc[df["PE_Ratio"] <= 0, "PE_Ratio"] = np.nan
+    df = df.dropna(subset=["PE_Ratio"]).sort_values("Date")
+    
+    df["Filing_Date"] = df["Date"] + pd.Timedelta(days=45)
+    return df[["Filing_Date", "PE_Ratio"]]
+
+netflix_pe = load_safe_pe(NETFLIX_PE_FILE)
+pfizer_pe = load_safe_pe(PFIZER_PE_FILE)
+
+# --- 4. EXTENSIVE FEATURE ENGINEERING (STRICTLY LAGGED) ---
+df_all["Return"] = df_all.groupby("Company")["Close"].pct_change() * 100
+
+sp500_returns = df_all[df_all["Company"] == "SP500"][["Date", "Return"]].rename(columns={"Return": "SP500_Return"})
+df_all = df_all.merge(sp500_returns, on="Date", how="left")
+
+# S&P 500 Lags
+df_all["SP500_Lag_1M"] = df_all.groupby("Company")["SP500_Return"].shift(1)
+
+# Historical return lags (1, 2, 3, 6, 12 months)
+for lag in [1, 2, 3, 6, 12]:
+    df_all[f"Return_Lag_{lag}M"] = df_all.groupby("Company")["Return"].shift(lag)
+
+# Rolling historical averages, volatility, and momentum (strictly shifted by 1 to prevent look-ahead)
+for window in [3, 6, 12]:
+    df_all[f"Return_Mean_{window}M"] = (
+        df_all.groupby("Company")["Return"]
+        .shift(1)
+        .rolling(window=window)
+        .mean()
+        .to_numpy()
+    )
+    df_all[f"Volatility_{window}M"] = (
+        df_all.groupby("Company")["Return"]
+        .shift(1)
+        .rolling(window=window)
+        .std()
+        .to_numpy()
+    )
+    df_all[f"Momentum_{window}M"] = (
+        (
+            df_all.groupby("Company")["Close"].shift(1)
+            / df_all.groupby("Company")["Close"].shift(window + 1)
+            - 1
+        ) * 100
+    ).to_numpy()
+
+# Target: Next month's return (t + 1)
+df_all["Next_Month_Return"] = df_all.groupby("Company")["Return"].shift(-1)
+
+# Merge P/E safely using merge_asof based on Filing Date
+model_data_list = []
+for comp, pe_df in [("Netflix", netflix_pe), ("Pfizer", pfizer_pe)]:
+    subset = df_all[df_all["Company"] == comp].copy().sort_values("Date")
+    subset["Month_End"] = subset["Date"] + pd.offsets.MonthEnd(0)
+    
+    merged = pd.merge_asof(
+        subset,
+        pe_df,
+        left_on="Month_End",
+        right_on="Filing_Date",
+        direction="backward"
+    )
+    model_data_list.append(merged)
+
+model_data = pd.concat(model_data_list, ignore_index=True)
+
+def safe_filename(value):
+    cleaned = "".join(char if char.isalnum() or char in "-_" else "_" for char in str(value))
+    return cleaned.strip("_")
+
+# --- 5. RECURSIVE (EXPANDING WINDOW) OLS REGRESSION & PLOTTING ---
+def run_recursive_regression(data, company, features, model_name):
+    print(f"\n--- Running Recursive OLS Model: {model_name} for {company} ---")
+    subset = data[data["Company"] == company].copy()
+    
+    # Ensure all required features and targets are present
+    required_cols = features + ["Next_Month_Return", "Date"]
+    subset = subset.dropna(subset=required_cols).sort_values("Date")
+    
+    initial_train = subset[subset["Date"] <= TRAIN_END]
+    test_subset = subset[(subset["Date"] >= TEST_START) & (subset["Date"] <= TEST_END)]
+    
+    if len(initial_train) == 0 or len(test_subset) == 0:
+        print("Skipped due to insufficient data in train or test splits.")
+        return None
+
+    predictions = []
+    actuals = []
+    target_dates = []
+    
+    # Expanding window training loop
+    current_train = initial_train.copy()
+    
+    for _, test_row in test_subset.iterrows():
+        X_train = sm.add_constant(current_train[features].astype(float), has_constant="add")
+        y_train = current_train["Next_Month_Return"].astype(float)
+        
+        # Fit OLS on data available up to this exact point in time
+        model = sm.OLS(y_train, X_train).fit()
+        
+        # Predict the test row
+        X_test_row = sm.add_constant(
+            pd.DataFrame([test_row[features]], index=[test_row.name]).astype(float),
+            has_constant="add"
+        )
+        X_test_row = X_test_row.reindex(columns=X_train.columns, fill_value=0)
+        
+        pred = model.predict(X_test_row).iloc[0]
+        
+        predictions.append(pred)
+        actuals.append(test_row["Next_Month_Return"])
+        target_dates.append(test_row["Date"])
+        
+        # Expand training data with the newly realized month (safe because its time has passed)
+        current_train = pd.concat([current_train, pd.DataFrame([test_row])], ignore_index=True)
+
+    predictions = np.array(predictions)
+    y_test = np.array(actuals)
+    
+    rmse = np.sqrt(mean_squared_error(y_test, predictions))
+    mae = mean_absolute_error(y_test, predictions)
+    r2 = r2_score(y_test, predictions)
+
+    print(f"Test RMSE: {rmse:.4f} | Test MAE: {mae:.4f} | R²: {r2:.4f}")
+
+    results = pd.DataFrame({
+        "Target_Month": target_dates,
+        "Actual_Return": y_test,
+        "Predicted_Return": predictions,
+        "Residual": y_test - predictions
+    })
+
+    filename = safe_filename(model_name)
+    results.to_csv(OUTPUT_FOLDER / f"{filename}_predictions.csv", index=False)
+
+    # Plot 1: Time Series
+    fig, ax = plt.subplots(figsize=(12, 6))
+    ax.plot(results["Target_Month"], results["Actual_Return"], label="Actual Return", marker="o", alpha=0.7)
+    ax.plot(results["Target_Month"], results["Predicted_Return"], label="Predicted Return", marker="x", alpha=0.7)
+    ax.axhline(0, linestyle="--", color="gray", linewidth=1)
+    ax.set_title(f"{model_name}: Recursive Actual vs. Predicted Returns Over Time")
+    ax.set_xlabel("Target Month")
+    ax.set_ylabel("Monthly Return (%)")
+    ax.legend()
+    ax.grid(True)
+    fig.tight_layout()
+    fig.savefig(str(OUTPUT_FOLDER / f"{filename}_time_series.png"), dpi=300)
+    plt.close(fig)
+
+    # Plot 2: Scatter
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.scatter(results["Actual_Return"], results["Predicted_Return"], alpha=0.7)
+    low = min(results["Actual_Return"].min(), results["Predicted_Return"].min())
+    high = max(results["Actual_Return"].max(), results["Predicted_Return"].max())
+    ax.plot([low, high], [low, high], linestyle="--", color="red", label="Ideal 45° Line")
+    ax.set_title(f"{model_name}: Actual vs. Predicted Scatter")
+    ax.set_xlabel("Actual Return (%)")
+    ax.set_ylabel("Predicted Return (%)")
+    ax.legend()
+    ax.grid(True)
+    fig.tight_layout()
+    fig.savefig(str(OUTPUT_FOLDER / f"{filename}_scatter.png"), dpi=300)
+    plt.close(fig)
+
+    # Plot 3: Residuals
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.scatter(results["Target_Month"], results["Residual"], color="purple", alpha=0.7)
+    ax.axhline(0, linestyle="--", color="gray", linewidth=1)
+    ax.set_title(f"{model_name}: Residuals Over Time")
+    ax.set_xlabel("Target Month")
+    ax.set_ylabel("Residual (%)")
+    ax.grid(True)
+    fig.tight_layout()
+    fig.savefig(str(OUTPUT_FOLDER / f"{filename}_residuals.png"), dpi=300)
+    plt.close(fig)
+    
+    return {
+        "Company": company,
+        "Model": model_name,
+        "RMSE": rmse,
+        "MAE": mae,
+        "R_Squared": r2
+    }
+
+# --- 6. HISTORICAL MONTE CARLO BENCHMARK (FIXED FOR NaNs) ---
+def run_monte_carlo_benchmark(data, company):
+    print(f"\n--- Running Monte Carlo Benchmark for {company} ---")
+    subset = data[data["Company"] == company].copy()
+    
+    # Drop rows where Next_Month_Return or Return is missing
+    subset = subset.dropna(subset=["Next_Month_Return", "Return", "Date"])
+    
+    train = subset[subset["Date"] <= TRAIN_END]
+    test = subset[(subset["Date"] >= TEST_START) & (subset["Date"] <= TEST_END)]
+    
+    if len(test) == 0:
+        print("Skipped Monte Carlo: No test data available.")
+        return None
+        
+    rng = np.random.default_rng(RANDOM_SEED)
+    predictions, y_test = [], []
+    
+    for idx, row in test.iterrows():
+        current_date = row["Date"]
+        # History available strictly prior to current test month
+        past_returns = subset.loc[subset["Date"] < current_date, "Return"].dropna().to_numpy()
+        
+        if len(past_returns) < 10:
+            simulated_mean = train["Return"].mean()
+        else:
+            simulated_paths = rng.choice(past_returns, size=N_SIMULATIONS, replace=True)
+            simulated_mean = np.mean(simulated_paths)
+            
+        predictions.append(simulated_mean)
+        y_test.append(row["Next_Month_Return"])
+        
+    predictions = np.array(predictions, dtype=float)
+    y_test = np.array(y_test, dtype=float)
+    
+    # Final safety filter to remove any accidental NaNs
+    valid_mask = ~np.isnan(predictions) & ~np.isnan(y_test)
+    predictions = predictions[valid_mask]
+    y_test = y_test[valid_mask]
+    
+    if len(y_test) == 0:
+        print("Skipped Monte Carlo: No valid numeric pairs remaining.")
+        return None
+    
+    rmse = np.sqrt(mean_squared_error(y_test, predictions))
+    mae = mean_absolute_error(y_test, predictions)
+    r2 = r2_score(y_test, predictions)
+    
+    print(f"MC Benchmark RMSE: {rmse:.4f} | Test MAE: {mae:.4f} | R²: {r2:.4f}")
+    
+    return {
+        "Company": company,
+        "Model": "Monte_Carlo_Benchmark",
+        "RMSE": rmse,
+        "MAE": mae,
+        "R_Squared": r2
+    }
+
+# --- 7. EXECUTE ALL MODELS ---
+results = []
+
+# Define feature sets including all requested lags and rolling metrics
+base_features = [
+    "SP500_Lag_1M",
+    "Return_Lag_1M", "Return_Lag_2M", "Return_Lag_3M", "Return_Lag_6M", "Return_Lag_12M",
+    "Return_Mean_3M", "Return_Mean_6M", "Return_Mean_12M",
+    "Volatility_3M", "Volatility_6M", "Volatility_12M",
+    "Momentum_3M", "Momentum_6M", "Momentum_12M"
+]
+
+pe_features = base_features + ["PE_Ratio"]
+
+for comp in ["Netflix", "Pfizer"]:
+    # 1. Recursive OLS Without P/E
+    res_base = run_recursive_regression(model_data, comp, base_features, f"{comp}_Recursive_Without_PE")
+    if res_base: results.append(res_base)
+    
+    # 2. Recursive OLS With P/E
+    res_pe = run_recursive_regression(model_data, comp, pe_features, f"{comp}_Recursive_With_PE")
+    if res_pe: results.append(res_pe)
+    
+    # 3. Monte Carlo Benchmark
+    res_mc = run_monte_carlo_benchmark(model_data, comp)
+    if res_mc: results.append(res_mc)
+
+summary_df = pd.DataFrame(results)
+summary_df.to_csv(OUTPUT_FOLDER / "recursive_model_comparison.csv", index=False)
+print("\nAll recursive models, comparison tables, and figures successfully created and saved to:", OUTPUT_FOLDER)
