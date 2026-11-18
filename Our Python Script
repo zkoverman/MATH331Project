@@ -1,5 +1,5 @@
 # ============================================================
-# MATH 331 STOCK RETURN PREDICTION PROJECT (RECURSIVE & FEATURE-RICH)
+# MATH 331 STOCK RETURN PREDICTION PROJECT 
 # ============================================================
 
 from pathlib import Path
