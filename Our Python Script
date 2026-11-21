@@ -1,11 +1,12 @@
 # ============================================================
-# MATH 331 STOCK RETURN PREDICTION PROJECT 
+# MATH 331 COMPREHENSIVE STOCK PREDICTION & ERROR ANALYSIS SUITE
 # ============================================================
 
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from sklearn.linear_model import Ridge
 import matplotlib.pyplot as plt
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import kagglehub
@@ -24,80 +25,80 @@ TEST_END = pd.Timestamp("2022-03-31")
 N_SIMULATIONS = 10000
 RANDOM_SEED = 331
 
-# --- 2. DOWNLOAD & LOAD DAILY DATA ---
+# --- 2. DOWNLOAD & LOAD DATA (STOCKS, S&P 500, VIX, & P/E) ---
 print("Downloading datasets via kagglehub...")
 netflix_path = kagglehub.dataset_download("adilshamim8/netflix-stock-price-history")
 pfizer_path = kagglehub.dataset_download("varpit94/pfizer-stock-data")
 sp500_path = kagglehub.dataset_download("yash16jr/snp500-dataset")
+vix_path = kagglehub.dataset_download("guillemservera/vix-cboe-volatility-index-daily-updated")
 
 def load_monthly_close(csv_dir, company_name):
     csv_file = list(Path(csv_dir).glob("**/*.csv"))[0]
     df = pd.read_csv(csv_file)
     df.columns = df.columns.str.strip()
-    
     date_col = "Date" if "Date" in df.columns else df.columns[0]
     close_col = "Close" if "Close" in df.columns else "Adj Close"
-    
-    df["Date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True)
-    df["Date"] = df["Date"].dt.tz_localize(None)
+    df["Date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True).dt.tz_localize(None)
     df = df.dropna(subset=["Date", close_col]).sort_values("Date")
-    
     monthly = df.set_index("Date")[close_col].resample("ME").last().reset_index()
     monthly.columns = ["Date", "Close"]
     monthly["Company"] = company_name
     return monthly
 
-netflix = load_monthly_close(netflix_path, "Netflix")
-pfizer = load_monthly_close(pfizer_path, "Pfizer")
-sp500 = load_monthly_close(sp500_path, "SP500")
+def load_monthly_vix(csv_dir):
+    csv_file = list(Path(csv_dir).glob("**/*.csv"))[0]
+    df = pd.read_csv(csv_file)
+    df.columns = df.columns.str.strip()
+    date_col = "Date" if "Date" in df.columns else df.columns[0]
+    val_col = "Close" if "Close" in df.columns else df.columns[1]
+    df["Date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True).dt.tz_localize(None)
+    df[val_col] = pd.to_numeric(df[val_col], errors="coerce")
+    df = df.dropna(subset=["Date", val_col]).sort_values("Date")
+    monthly_vix = df.set_index("Date")[val_col].resample("ME").last().reset_index()
+    monthly_vix.columns = ["Date", "VIX"]
+    return monthly_vix
 
-df_all = pd.concat([netflix, pfizer, sp500], ignore_index=True)
-
-# --- 3. LOAD AND CLEAN QUARTERLY P/E DATA (WITH 45-DAY FILING LAG) ---
 def load_safe_pe(filepath):
     df = pd.read_csv(filepath, sep=None, engine="python", encoding="utf-8-sig")
     df.columns = df.columns.str.strip()
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     df["PE_Ratio"] = pd.to_numeric(df["PE_Ratio"].astype(str).str.replace(r"[$,]", "", regex=True), errors="coerce")
-    
     df = df.dropna(subset=["Date", "PE_Ratio"])
     df.loc[df["PE_Ratio"] <= 0, "PE_Ratio"] = np.nan
     df = df.dropna(subset=["PE_Ratio"]).sort_values("Date")
-    
     df["Filing_Date"] = df["Date"] + pd.Timedelta(days=45)
     return df[["Filing_Date", "PE_Ratio"]]
+
+netflix = load_monthly_close(netflix_path, "Netflix")
+pfizer = load_monthly_close(pfizer_path, "Pfizer")
+sp500 = load_monthly_close(sp500_path, "SP500")
+vix_df = load_monthly_vix(vix_path)
 
 netflix_pe = load_safe_pe(NETFLIX_PE_FILE)
 pfizer_pe = load_safe_pe(PFIZER_PE_FILE)
 
-# --- 4. EXTENSIVE FEATURE ENGINEERING (STRICTLY LAGGED) ---
+df_all = pd.concat([netflix, pfizer, sp500], ignore_index=True)
+
+# --- 3. FEATURE ENGINEERING (STRICTLY LAGGED) ---
 df_all["Return"] = df_all.groupby("Company")["Close"].pct_change() * 100
 
 sp500_returns = df_all[df_all["Company"] == "SP500"][["Date", "Return"]].rename(columns={"Return": "SP500_Return"})
 df_all = df_all.merge(sp500_returns, on="Date", how="left")
+df_all = df_all.merge(vix_df, on="Date", how="left")
 
-# S&P 500 Lags
+df_all["VIX"] = df_all.groupby("Company")["VIX"].ffill()
+df_all["VIX_Lag_1M"] = df_all.groupby("Company")["VIX"].shift(1)
 df_all["SP500_Lag_1M"] = df_all.groupby("Company")["SP500_Return"].shift(1)
 
-# Historical return lags (1, 2, 3, 6, 12 months)
 for lag in [1, 2, 3, 6, 12]:
     df_all[f"Return_Lag_{lag}M"] = df_all.groupby("Company")["Return"].shift(lag)
 
-# Rolling historical averages, volatility, and momentum (strictly shifted by 1 to prevent look-ahead)
 for window in [3, 6, 12]:
     df_all[f"Return_Mean_{window}M"] = (
-        df_all.groupby("Company")["Return"]
-        .shift(1)
-        .rolling(window=window)
-        .mean()
-        .to_numpy()
+        df_all.groupby("Company")["Return"].shift(1).rolling(window=window).mean().to_numpy()
     )
     df_all[f"Volatility_{window}M"] = (
-        df_all.groupby("Company")["Return"]
-        .shift(1)
-        .rolling(window=window)
-        .std()
-        .to_numpy()
+        df_all.groupby("Company")["Return"].shift(1).rolling(window=window).std().to_numpy()
     )
     df_all[f"Momentum_{window}M"] = (
         (
@@ -107,36 +108,32 @@ for window in [3, 6, 12]:
         ) * 100
     ).to_numpy()
 
-# Target: Next month's return (t + 1)
 df_all["Next_Month_Return"] = df_all.groupby("Company")["Return"].shift(-1)
 
-# Merge P/E safely using merge_asof based on Filing Date
+# Merge P/E ratios safely
 model_data_list = []
 for comp, pe_df in [("Netflix", netflix_pe), ("Pfizer", pfizer_pe)]:
     subset = df_all[df_all["Company"] == comp].copy().sort_values("Date")
     subset["Month_End"] = subset["Date"] + pd.offsets.MonthEnd(0)
-    
-    merged = pd.merge_asof(
-        subset,
-        pe_df,
-        left_on="Month_End",
-        right_on="Filing_Date",
-        direction="backward"
-    )
+    merged = pd.merge_asof(subset, pe_df, left_on="Month_End", right_on="Filing_Date", direction="backward")
     model_data_list.append(merged)
 
-model_data = pd.concat(model_data_list, ignore_index=True)
+sp500_subset = df_all[df_all["Company"] == "SP500"].copy()
+model_data = pd.concat(model_data_list + [sp500_subset], ignore_index=True)
+
+all_returns = model_data["Next_Month_Return"].dropna()
+GLOBAL_YMIN = all_returns.min() - 3
+GLOBAL_YMAX = all_returns.max() + 3
 
 def safe_filename(value):
     cleaned = "".join(char if char.isalnum() or char in "-_" else "_" for char in str(value))
     return cleaned.strip("_")
 
-# --- 5. RECURSIVE (EXPANDING WINDOW) OLS REGRESSION & PLOTTING ---
+# --- 4. RECURSIVE OLS REGRESSION ENGINE ---
 def run_recursive_regression(data, company, features, model_name):
-    print(f"\n--- Running Recursive OLS Model: {model_name} for {company} ---")
+    print(f"\n--- Running: {model_name} for {company} ---")
     subset = data[data["Company"] == company].copy()
     
-    # Ensure all required features and targets are present
     required_cols = features + ["Next_Month_Return", "Date"]
     subset = subset.dropna(subset=required_cols).sort_values("Date")
     
@@ -144,37 +141,27 @@ def run_recursive_regression(data, company, features, model_name):
     test_subset = subset[(subset["Date"] >= TEST_START) & (subset["Date"] <= TEST_END)]
     
     if len(initial_train) == 0 or len(test_subset) == 0:
-        print("Skipped due to insufficient data in train or test splits.")
         return None
 
-    predictions = []
-    actuals = []
-    target_dates = []
-    
-    # Expanding window training loop
+    predictions, actuals, target_dates = [], [], []
     current_train = initial_train.copy()
     
     for _, test_row in test_subset.iterrows():
         X_train = sm.add_constant(current_train[features].astype(float), has_constant="add")
         y_train = current_train["Next_Month_Return"].astype(float)
         
-        # Fit OLS on data available up to this exact point in time
         model = sm.OLS(y_train, X_train).fit()
         
-        # Predict the test row
         X_test_row = sm.add_constant(
             pd.DataFrame([test_row[features]], index=[test_row.name]).astype(float),
             has_constant="add"
         )
         X_test_row = X_test_row.reindex(columns=X_train.columns, fill_value=0)
-        
         pred = model.predict(X_test_row).iloc[0]
         
         predictions.append(pred)
         actuals.append(test_row["Next_Month_Return"])
         target_dates.append(test_row["Date"])
-        
-        # Expand training data with the newly realized month (safe because its time has passed)
         current_train = pd.concat([current_train, pd.DataFrame([test_row])], ignore_index=True)
 
     predictions = np.array(predictions)
@@ -183,8 +170,11 @@ def run_recursive_regression(data, company, features, model_name):
     rmse = np.sqrt(mean_squared_error(y_test, predictions))
     mae = mean_absolute_error(y_test, predictions)
     r2 = r2_score(y_test, predictions)
+    
+    # Error Analysis: Directional Accuracy (Sign Hit Rate)
+    correct_dir = (np.sign(predictions) == np.sign(y_test)).mean() * 100
 
-    print(f"Test RMSE: {rmse:.4f} | Test MAE: {mae:.4f} | R²: {r2:.4f}")
+    print(f"RMSE: {rmse:.4f} | MAE: {mae:.4f} | R²: {r2:.4f} | Trend Hit Rate: {correct_dir:.1f}%")
 
     results = pd.DataFrame({
         "Target_Month": target_dates,
@@ -196,12 +186,13 @@ def run_recursive_regression(data, company, features, model_name):
     filename = safe_filename(model_name)
     results.to_csv(OUTPUT_FOLDER / f"{filename}_predictions.csv", index=False)
 
-    # Plot 1: Time Series
+    # Plot 1: Time Series (Clean lines, uniform Y-axis, no markers)
     fig, ax = plt.subplots(figsize=(12, 6))
-    ax.plot(results["Target_Month"], results["Actual_Return"], label="Actual Return", marker="o", alpha=0.7)
-    ax.plot(results["Target_Month"], results["Predicted_Return"], label="Predicted Return", marker="x", alpha=0.7)
+    ax.plot(results["Target_Month"], results["Actual_Return"], label="Actual Return", alpha=0.8)
+    ax.plot(results["Target_Month"], results["Predicted_Return"], label="Predicted Return", alpha=0.8)
     ax.axhline(0, linestyle="--", color="gray", linewidth=1)
-    ax.set_title(f"{model_name}: Recursive Actual vs. Predicted Returns Over Time")
+    ax.set_ylim(GLOBAL_YMIN, GLOBAL_YMAX)
+    ax.set_title(f"{model_name}: Actual vs. Predicted Returns Over Time")
     ax.set_xlabel("Target Month")
     ax.set_ylabel("Monthly Return (%)")
     ax.legend()
@@ -213,9 +204,9 @@ def run_recursive_regression(data, company, features, model_name):
     # Plot 2: Scatter
     fig, ax = plt.subplots(figsize=(6, 6))
     ax.scatter(results["Actual_Return"], results["Predicted_Return"], alpha=0.7)
-    low = min(results["Actual_Return"].min(), results["Predicted_Return"].min())
-    high = max(results["Actual_Return"].max(), results["Predicted_Return"].max())
-    ax.plot([low, high], [low, high], linestyle="--", color="red", label="Ideal 45° Line")
+    ax.plot([GLOBAL_YMIN, GLOBAL_YMAX], [GLOBAL_YMIN, GLOBAL_YMAX], linestyle="--", color="red", label="Ideal 45°")
+    ax.set_xlim(GLOBAL_YMIN, GLOBAL_YMAX)
+    ax.set_ylim(GLOBAL_YMIN, GLOBAL_YMAX)
     ax.set_title(f"{model_name}: Actual vs. Predicted Scatter")
     ax.set_xlabel("Actual Return (%)")
     ax.set_ylabel("Predicted Return (%)")
@@ -224,89 +215,175 @@ def run_recursive_regression(data, company, features, model_name):
     fig.tight_layout()
     fig.savefig(str(OUTPUT_FOLDER / f"{filename}_scatter.png"), dpi=300)
     plt.close(fig)
-
-    # Plot 3: Residuals
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.scatter(results["Target_Month"], results["Residual"], color="purple", alpha=0.7)
-    ax.axhline(0, linestyle="--", color="gray", linewidth=1)
-    ax.set_title(f"{model_name}: Residuals Over Time")
-    ax.set_xlabel("Target Month")
-    ax.set_ylabel("Residual (%)")
-    ax.grid(True)
-    fig.tight_layout()
-    fig.savefig(str(OUTPUT_FOLDER / f"{filename}_residuals.png"), dpi=300)
-    plt.close(fig)
     
     return {
         "Company": company,
         "Model": model_name,
         "RMSE": rmse,
         "MAE": mae,
-        "R_Squared": r2
+        "R_Squared": r2,
+        "Trend_Hit_Rate_%": correct_dir
     }
 
-# --- 6. HISTORICAL MONTE CARLO BENCHMARK (FIXED FOR NaNs) ---
-def run_monte_carlo_benchmark(data, company):
-    print(f"\n--- Running Monte Carlo Benchmark for {company} ---")
+# --- 5. RECURSIVE RIDGE REGRESSION ENGINE ---
+def run_recursive_ridge(data, company, features, model_name, alpha=1.0):
+    print(f"\n--- Running: {model_name} for {company} ---")
     subset = data[data["Company"] == company].copy()
     
-    # Drop rows where Next_Month_Return or Return is missing
+    required_cols = features + ["Next_Month_Return", "Date"]
+    subset = subset.dropna(subset=required_cols).sort_values("Date")
+    
+    initial_train = subset[subset["Date"] <= TRAIN_END]
+    test_subset = subset[(subset["Date"] >= TEST_START) & (subset["Date"] <= TEST_END)]
+    
+    if len(initial_train) == 0 or len(test_subset) == 0:
+        return None
+
+    predictions, actuals, target_dates = [], [], []
+    current_train = initial_train.copy()
+    
+    for _, test_row in test_subset.iterrows():
+        X_train = current_train[features].astype(float)
+        y_train = current_train["Next_Month_Return"].astype(float)
+        
+        ridge = Ridge(alpha=alpha)
+        ridge.fit(X_train, y_train)
+        
+        X_test_row = pd.DataFrame([test_row[features]], index=[test_row.name]).astype(float)
+        pred = ridge.predict(X_test_row)[0]
+        
+        predictions.append(pred)
+        actuals.append(test_row["Next_Month_Return"])
+        target_dates.append(test_row["Date"])
+        current_train = pd.concat([current_train, pd.DataFrame([test_row])], ignore_index=True)
+
+    predictions = np.array(predictions)
+    y_test = np.array(actuals)
+    
+    rmse = np.sqrt(mean_squared_error(y_test, predictions))
+    mae = mean_absolute_error(y_test, predictions)
+    r2 = r2_score(y_test, predictions)
+    correct_dir = (np.sign(predictions) == np.sign(y_test)).mean() * 100
+
+    print(f"RMSE: {rmse:.4f} | MAE: {mae:.4f} | R²: {r2:.4f} | Trend Hit Rate: {correct_dir:.1f}%")
+
+    results = pd.DataFrame({
+        "Target_Month": target_dates,
+        "Actual_Return": y_test,
+        "Predicted_Return": predictions,
+        "Residual": y_test - predictions
+    })
+
+    filename = safe_filename(model_name)
+    results.to_csv(OUTPUT_FOLDER / f"{filename}_predictions.csv", index=False)
+
+    # Time Series Plot
+    fig, ax = plt.subplots(figsize=(12, 6))
+    ax.plot(results["Target_Month"], results["Actual_Return"], label="Actual Return", alpha=0.8)
+    ax.plot(results["Target_Month"], results["Predicted_Return"], label="Predicted Return", alpha=0.8)
+    ax.axhline(0, linestyle="--", color="gray", linewidth=1)
+    ax.set_ylim(GLOBAL_YMIN, GLOBAL_YMAX)
+    ax.set_title(f"{model_name}: Actual vs. Predicted Returns Over Time")
+    ax.set_xlabel("Target Month")
+    ax.set_ylabel("Monthly Return (%)")
+    ax.legend()
+    ax.grid(True)
+    fig.tight_layout()
+    fig.savefig(str(OUTPUT_FOLDER / f"{filename}_time_series.png"), dpi=300)
+    plt.close(fig)
+
+    return {
+        "Company": company,
+        "Model": model_name,
+        "RMSE": rmse,
+        "MAE": mae,
+        "R_Squared": r2,
+        "Trend_Hit_Rate_%": correct_dir
+    }
+
+# --- 6. ADVANCED STUDENT-T MONTE CARLO BENCHMARK ---
+def run_advanced_monte_carlo(data, company):
+    model_name = f"{company}_Advanced_StudentT_MC"
+    print(f"\n--- Running: {model_name} ---")
+    subset = data[data["Company"] == company].copy()
     subset = subset.dropna(subset=["Next_Month_Return", "Return", "Date"])
     
     train = subset[subset["Date"] <= TRAIN_END]
     test = subset[(subset["Date"] >= TEST_START) & (subset["Date"] <= TEST_END)]
     
     if len(test) == 0:
-        print("Skipped Monte Carlo: No test data available.")
         return None
         
     rng = np.random.default_rng(RANDOM_SEED)
-    predictions, y_test = [], []
+    predictions, actuals, target_dates = [], [], []
     
-    for idx, row in test.iterrows():
+    for _, row in test.iterrows():
         current_date = row["Date"]
-        # History available strictly prior to current test month
         past_returns = subset.loc[subset["Date"] < current_date, "Return"].dropna().to_numpy()
         
-        if len(past_returns) < 10:
+        if len(past_returns) < 12:
             simulated_mean = train["Return"].mean()
         else:
-            simulated_paths = rng.choice(past_returns, size=N_SIMULATIONS, replace=True)
+            recent_returns = past_returns[-12:]
+            local_mean = np.mean(recent_returns)
+            local_std = np.std(recent_returns)
+            
+            df_t = 5
+            raw_t = rng.standard_t(df=df_t, size=N_SIMULATIONS)
+            scale_factor = np.sqrt((df_t - 2) / df_t)
+            simulated_paths = local_mean + raw_t * scale_factor * max(local_std, 0.001)
             simulated_mean = np.mean(simulated_paths)
             
         predictions.append(simulated_mean)
-        y_test.append(row["Next_Month_Return"])
+        actuals.append(row["Next_Month_Return"])
+        target_dates.append(current_date)
         
     predictions = np.array(predictions, dtype=float)
-    y_test = np.array(y_test, dtype=float)
-    
-    # Final safety filter to remove any accidental NaNs
-    valid_mask = ~np.isnan(predictions) & ~np.isnan(y_test)
-    predictions = predictions[valid_mask]
-    y_test = y_test[valid_mask]
-    
-    if len(y_test) == 0:
-        print("Skipped Monte Carlo: No valid numeric pairs remaining.")
-        return None
+    y_test = np.array(actuals, dtype=float)
     
     rmse = np.sqrt(mean_squared_error(y_test, predictions))
     mae = mean_absolute_error(y_test, predictions)
     r2 = r2_score(y_test, predictions)
-    
-    print(f"MC Benchmark RMSE: {rmse:.4f} | Test MAE: {mae:.4f} | R²: {r2:.4f}")
-    
+    correct_dir = (np.sign(predictions) == np.sign(y_test)).mean() * 100
+
+    print(f"RMSE: {rmse:.4f} | MAE: {mae:.4f} | R²: {r2:.4f} | Trend Hit Rate: {correct_dir:.1f}%")
+
+    results = pd.DataFrame({
+        "Target_Month": target_dates,
+        "Actual_Return": y_test,
+        "Predicted_Return": predictions,
+        "Residual": y_test - predictions
+    })
+    filename = safe_filename(model_name)
+    results.to_csv(OUTPUT_FOLDER / f"{filename}_predictions.csv", index=False)
+
+    # Time Series Plot
+    fig, ax = plt.subplots(figsize=(12, 6))
+    ax.plot(results["Target_Month"], results["Actual_Return"], label="Actual Return", alpha=0.8)
+    ax.plot(results["Target_Month"], results["Predicted_Return"], label="Predicted Return", alpha=0.8)
+    ax.axhline(0, linestyle="--", color="gray", linewidth=1)
+    ax.set_ylim(GLOBAL_YMIN, GLOBAL_YMAX)
+    ax.set_title(f"{model_name}: Actual vs. Predicted Returns Over Time")
+    ax.set_xlabel("Target Month")
+    ax.set_ylabel("Monthly Return (%)")
+    ax.legend()
+    ax.grid(True)
+    fig.tight_layout()
+    fig.savefig(str(OUTPUT_FOLDER / f"{filename}_time_series.png"), dpi=300)
+    plt.close(fig)
+
     return {
         "Company": company,
-        "Model": "Monte_Carlo_Benchmark",
+        "Model": model_name,
         "RMSE": rmse,
         "MAE": mae,
-        "R_Squared": r2
+        "R_Squared": r2,
+        "Trend_Hit_Rate_%": correct_dir
     }
 
 # --- 7. EXECUTE ALL MODELS ---
 results = []
 
-# Define feature sets including all requested lags and rolling metrics
 base_features = [
     "SP500_Lag_1M",
     "Return_Lag_1M", "Return_Lag_2M", "Return_Lag_3M", "Return_Lag_6M", "Return_Lag_12M",
@@ -316,20 +393,321 @@ base_features = [
 ]
 
 pe_features = base_features + ["PE_Ratio"]
+vix_features = base_features + ["VIX_Lag_1M"]
 
 for comp in ["Netflix", "Pfizer"]:
-    # 1. Recursive OLS Without P/E
-    res_base = run_recursive_regression(model_data, comp, base_features, f"{comp}_Recursive_Without_PE")
-    if res_base: results.append(res_base)
+    # 1. Base OLS
+    r1 = run_recursive_regression(model_data, comp, base_features, f"{comp}_Base_OLS")
+    if r1: results.append(r1)
     
-    # 2. Recursive OLS With P/E
-    res_pe = run_recursive_regression(model_data, comp, pe_features, f"{comp}_Recursive_With_PE")
-    if res_pe: results.append(res_pe)
+    # 2. OLS with P/E Ratio
+    r2 = run_recursive_regression(model_data, comp, pe_features, f"{comp}_OLS_with_PE")
+    if r2: results.append(r2)
     
-    # 3. Monte Carlo Benchmark
-    res_mc = run_monte_carlo_benchmark(model_data, comp)
-    if res_mc: results.append(res_mc)
+    # 3. OLS with VIX
+    r3 = run_recursive_regression(model_data, comp, vix_features, f"{comp}_OLS_with_VIX")
+    if r3: results.append(r3)
+    
+    # 4. Ridge Regression
+    r4 = run_recursive_ridge(model_data, comp, vix_features, f"{comp}_Ridge_Regression", alpha=10.0)
+    if r4: results.append(r4)
+    
+    # 5. Advanced Monte Carlo Benchmark
+    r5 = run_advanced_monte_carlo(model_data, comp)
+    if r5: results.append(r5)
 
 summary_df = pd.DataFrame(results)
-summary_df.to_csv(OUTPUT_FOLDER / "recursive_model_comparison.csv", index=False)
-print("\nAll recursive models, comparison tables, and figures successfully created and saved to:", OUTPUT_FOLDER)
+summary_df.to_csv(OUTPUT_FOLDER / "all_models_comprehensive_summary.csv", index=False)
+print("\n==============================================")
+print("FINAL ERROR ANALYSIS & MODEL SUMMARY TABLE")
+print("==============================================")
+print(summary_df.to_string(index=False))
+
+# --- GENERATE OVERALL RMSE COMPARISON BAR CHART ---
+fig, ax = plt.subplots(figsize=(14, 7))
+companies = summary_df["Company"].unique()
+x = np.arange(len(companies))
+models = summary_df["Model"].unique()
+width = 0.15
+
+for i, model_name in enumerate(models):
+    subset = summary_df[summary_df["Model"] == model_name]
+    rmse_vals = [subset[subset["Company"] == c]["RMSE"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    ax.bar(x + (i * width) - (width * 2), rmse_vals, width, label=model_name)
+
+ax.set_ylabel("Root Mean Squared Error (RMSE)")
+ax.set_title("Comprehensive Out-of-Sample RMSE Comparison Across All Models")
+ax.set_xticks(x)
+ax.set_xticklabels(companies)
+ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+ax.grid(axis="y", linestyle="--", alpha=0.7)
+fig.tight_layout()
+fig.savefig(str(OUTPUT_FOLDER / "all_models_rmse_comparison.png"), dpi=300)
+plt.close(fig)
+
+print(f"\nAll models executed successfully! Results and figures saved to: {OUTPUT_FOLDER}")
+
+############################
+
+fig, (ax1, ax2) = plt.subplots(nrows=2, ncols=1, figsize=(12, 10))
+
+companies = summary_df["Company"].unique()
+models = summary_df["Model"].unique()
+x = np.arange(len(companies))
+width = 0.15
+
+# --- Panel 1: Error Analysis (RMSE Comparison) ---
+for i, model_name in enumerate(models):
+    subset = summary_df[summary_df["Model"] == model_name]
+    rmse_vals = [subset[subset["Company"] == c]["RMSE"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    ax1.bar(x + (i * width) - (width * 2), rmse_vals, width, label=model_name)
+
+ax1.set_ylabel("Root Mean Squared Error (RMSE)")
+ax1.set_title("Model Performance Comparison: RMSE (Lower is Better)")
+ax1.set_xticks(x)
+ax1.set_xticklabels(companies)
+ax1.legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+ax1.grid(axis="y", linestyle="--", alpha=0.7)
+
+# --- Panel 2: Error Analysis (Directional Trend Accuracy %) ---
+for i, model_name in enumerate(models):
+    subset = summary_df[summary_df["Model"] == model_name]
+    hit_vals = [subset[subset["Company"] == c]["Trend_Hit_Rate_%"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    ax2.bar(x + (i * width) - (width * 2), hit_vals, width, label=model_name)
+
+ax2.axhline(50, linestyle="--", color="red", label="Random Guess Baseline (50%)")
+ax2.set_ylabel("Trend Hit Rate (%)")
+ax2.set_title("Error Analysis: Directional Trend Accuracy (Higher is Better)")
+ax2.set_xticks(x)
+ax2.set_xticklabels(companies)
+ax2.legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+ax2.grid(axis="y", linestyle="--", alpha=0.7)
+
+fig.tight_layout()
+fig.savefig(OUTPUT_FOLDER / "all_models_detailed_error_analysis.png", dpi=300)
+plt.show()
+
+### EXTRA ERROR ANALYSIS
+# ============================================================
+# COMPLETE FINAL ERROR ANALYSIS & PLOTTING SUITE
+# (WITH VALUE LABELS ON ALL BARS & SAFE WINDOWS PATHS)
+# ============================================================
+from scipy.stats import spearmanr
+from sklearn.metrics import precision_score, recall_score, f1_score
+
+# Ensure output directory exists
+OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
+
+advanced_metrics_list = []
+
+for csv_file in OUTPUT_FOLDER.glob("*_predictions.csv"):
+    model_name = csv_file.stem.replace("_predictions", "")
+    company = "Netflix" if "Netflix" in model_name else "Pfizer"
+    
+    df_res = pd.read_csv(csv_file)
+    if len(df_res) == 0:
+        continue
+        
+    actuals = df_res["Actual_Return"].to_numpy()
+    preds = df_res["Predicted_Return"].to_numpy()
+    
+    spearman_corr, _ = spearmanr(actuals, preds)
+    
+    actual_bin = (actuals > 0).astype(int)
+    pred_bin = (preds > 0).astype(int)
+    
+    acc = (actual_bin == pred_bin).mean() * 100
+    precision = precision_score(actual_bin, pred_bin, zero_division=0) * 100
+    recall = recall_score(actual_bin, pred_bin, zero_division=0) * 100
+    f1 = f1_score(actual_bin, pred_bin, zero_division=0)
+    
+    df_res["Squared_Error"] = (df_res["Actual_Return"] - df_res["Predicted_Return"]) ** 2
+    df_res["Rolling_RMSE"] = np.sqrt(df_res["Squared_Error"].rolling(window=12).mean())
+    avg_rolling_rmse = df_res["Rolling_RMSE"].mean()
+    
+    advanced_metrics_list.append({
+        "Company": company,
+        "Model": model_name,
+        "Spearman_Corr": spearman_corr,
+        "Binary_Accuracy_%": acc,
+        "Binary_Precision_%": precision,
+        "Binary_Recall_%": recall,
+        "Binary_F1": f1,
+        "Avg_12M_Rolling_RMSE": avg_rolling_rmse
+    })
+
+advanced_df = pd.DataFrame(advanced_metrics_list)
+advanced_df.to_csv(str(OUTPUT_FOLDER / "advanced_error_analysis_summary.csv"), index=False)
+
+print("\n============================================================")
+print("ADVANCED ERROR ANALYSIS SUMMARY TABLE")
+print("============================================================")
+print(advanced_df.to_string(index=False))
+
+# --- FIGURE 1: RMSE & DIRECTIONAL TREND ACCURACY (WITH VALUE LABELS) ---
+fig, (ax1, ax2) = plt.subplots(nrows=2, ncols=1, figsize=(12, 12))
+
+companies = summary_df["Company"].unique()
+models = summary_df["Model"].unique()
+x = np.arange(len(companies))
+width = 0.15
+
+# Panel 1: RMSE
+for i, model_name in enumerate(models):
+    subset = summary_df[summary_df["Model"] == model_name]
+    vals = [subset[subset["Company"] == c]["RMSE"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    bars = ax1.bar(x + (i * width) - (width * 2), vals, width, label=model_name)
+    ax1.bar_label(bars, fmt='%.2f', padding=3, fontsize=7, rotation=45)
+
+ax1.set_ylabel("Root Mean Squared Error (RMSE)")
+ax1.set_title("Model Performance Comparison: RMSE (Lower is Better)")
+ax1.set_xticks(x)
+ax1.set_xticklabels(companies)
+ax1.legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+ax1.grid(axis="y", linestyle="--", alpha=0.7)
+
+# Panel 2: Directional Trend Accuracy (%) WITH VALUE LABELS
+for i, model_name in enumerate(models):
+    subset = summary_df[summary_df["Model"] == model_name]
+    vals = [subset[subset["Company"] == c]["Trend_Hit_Rate_%"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    bars = ax2.bar(x + (i * width) - (width * 2), vals, width, label=model_name)
+    ax2.bar_label(bars, fmt='%.1f%%', padding=3, fontsize=7, rotation=45)
+
+ax2.axhline(50, linestyle="--", color="red", label="Random Guess Baseline (50%)")
+ax2.set_ylabel("Trend Hit Rate (%)")
+ax2.set_title("Error Analysis: Directional Trend Accuracy (Higher is Better)")
+ax2.set_xticks(x)
+ax2.set_xticklabels(companies)
+ax2.legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+ax2.grid(axis="y", linestyle="--", alpha=0.7)
+ax2.set_ylim(0, 115)
+
+fig.tight_layout()
+fig.savefig(str(OUTPUT_FOLDER / "all_models_detailed_error_analysis.png"), dpi=300)
+plt.close(fig)
+
+
+# --- FIGURE 2: ADVANCED METRICS (SPEARMAN, BINARY ACCURACY, ROLLING RMSE) ---
+fig, axes = plt.subplots(nrows=3, ncols=1, figsize=(12, 16))
+
+# Panel 1: Spearman Rank Correlation
+for i, model_name in enumerate(models):
+    subset = advanced_df[advanced_df["Model"] == model_name]
+    vals = [subset[subset["Company"] == c]["Spearman_Corr"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    bars = axes[0].bar(x + (i * width) - (width * 2), vals, width, label=model_name)
+    axes[0].bar_label(bars, fmt='%.2f', padding=3, fontsize=7, rotation=45)
+
+axes[0].axhline(0, linestyle="--", color="gray")
+axes[0].set_ylabel("Spearman Correlation")
+axes[0].set_title("Spearman Rank Correlation (Trend Ranking Accuracy)")
+axes[0].set_xticks(x)
+axes[0].set_xticklabels(companies)
+axes[0].legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+axes[0].grid(axis="y", linestyle="--", alpha=0.7)
+
+# Panel 2: Binary Classification Accuracy (%)
+for i, model_name in enumerate(models):
+    subset = advanced_df[advanced_df["Model"] == model_name]
+    vals = [subset[subset["Company"] == c]["Binary_Accuracy_%"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    bars = axes[1].bar(x + (i * width) - (width * 2), vals, width, label=model_name)
+    axes[1].bar_label(bars, fmt='%.1f%%', padding=3, fontsize=7, rotation=45)
+
+axes[1].axhline(50, linestyle="--", color="red", label="Random Guess (50%)")
+axes[1].set_ylabel("Accuracy (%)")
+axes[1].set_title("Binary Directional Classification Accuracy (Up/Down Prediction)")
+axes[1].set_xticks(x)
+axes[1].set_xticklabels(companies)
+axes[1].legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+axes[1].grid(axis="y", linestyle="--", alpha=0.7)
+axes[1].set_ylim(0, 115)
+
+# Panel 3: Average 12-Month Rolling RMSE
+for i, model_name in enumerate(models):
+    subset = advanced_df[advanced_df["Model"] == model_name]
+    vals = [subset[subset["Company"] == c]["Avg_12M_Rolling_RMSE"].values[0] if c in subset["Company"].values else 0 for c in companies]
+    bars = axes[2].bar(x + (i * width) - (width * 2), vals, width, label=model_name)
+    axes[2].bar_label(bars, fmt='%.2f', padding=3, fontsize=7, rotation=45)
+
+axes[2].set_ylabel("Rolling RMSE (%)")
+axes[2].set_title("Average 12-Month Rolling RMSE (Error Stability Over Time)")
+axes[2].set_xticks(x)
+axes[2].set_xticklabels(companies)
+axes[2].legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+axes[2].grid(axis="y", linestyle="--", alpha=0.7)
+
+fig.tight_layout()
+fig.savefig(str(OUTPUT_FOLDER / "advanced_error_metrics_comparison.png"), dpi=300)
+plt.show()
+
+# ============================================================
+# GENERATE ACTUAL PRICE VS. MODEL PREDICTED PRICE GRAPHS
+# ============================================================
+
+for company in ["Netflix", "Pfizer"]:
+    fig, ax = plt.subplots(figsize=(12, 6))
+    
+    # 1. Extract actual prices for the test period
+    comp_subset = model_data[
+        (model_data["Company"] == company) & 
+        (model_data["Date"] >= TEST_START) & 
+        (model_data["Date"] <= TEST_END)
+    ].sort_values("Date")
+    
+    if len(comp_subset) == 0:
+        continue
+        
+    # Plot Actual Close Price as the baseline thick black line
+    ax.plot(
+        comp_subset["Date"], 
+        comp_subset["Close"], 
+        label="Actual Stock Price", 
+        color="black", 
+        linewidth=2.5, 
+        zorder=5
+    )
+    
+    # 2. Loop through each model's prediction file to reconstruct and plot price paths
+    for csv_file in OUTPUT_FOLDER.glob(f"{company}_*_predictions.csv"):
+        model_label = csv_file.stem.replace(f"{company}_", "").replace("_predictions", "")
+        df_pred = pd.read_csv(csv_file)
+        df_pred["Target_Month"] = pd.to_datetime(df_pred["Target_Month"])
+        df_pred = df_pred.sort_values("Target_Month")
+        
+        # Get the closing price right before the test period to anchor our price reconstruction
+        prior_data = model_data[
+            (model_data["Company"] == company) & 
+            (model_data["Date"] < TEST_START)
+        ]
+        
+        if len(prior_data) > 0:
+            base_price = prior_data.iloc[-1]["Close"]
+            reconstructed_prices = []
+            
+            # Compound the predicted monthly returns (%) into a price path
+            for ret in df_pred["Predicted_Return"]:
+                base_price = base_price * (1 + ret / 100)
+                reconstructed_prices.append(base_price)
+                
+            ax.plot(
+                df_pred["Target_Month"], 
+                reconstructed_prices, 
+                label=f"{model_label} Price Path", 
+                alpha=0.85, 
+                linewidth=1.5,
+                linestyle="--"
+            )
+
+    ax.set_title(f"{company}: Actual Stock Prices vs. Model Reconstructed Price Paths", fontsize=12, fontweight="bold")
+    ax.set_xlabel("Date", fontsize=10)
+    ax.set_ylabel("Stock Price ($)", fontsize=10)
+    ax.legend(bbox_to_anchor=(1.05, 1), loc="upper left", fontsize=8)
+    ax.grid(True, linestyle="--", alpha=0.7)
+    
+    fig.tight_layout()
+    
+    # Save the individual company price graph safely
+    safe_comp_name = safe_filename(company)
+    fig.savefig(str(OUTPUT_FOLDER / f"{safe_comp_name}_price_comparison_graph.png"), dpi=300)
+    plt.show()
+
+print(f"\nPrice comparison graphs successfully generated and saved to: {OUTPUT_FOLDER}")
