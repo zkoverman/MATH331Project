@@ -1,5 +1,5 @@
 # ============================================================
-# MATH 331 COMPREHENSIVE STOCK PREDICTION & ERROR ANALYSIS SUITE
+# MATH 331 COMPREHENSIVE STOCK PREDICTION & ERROR ANALYSIS 
 # ============================================================
 
 from pathlib import Path
@@ -447,7 +447,9 @@ plt.close(fig)
 
 print(f"\nAll models executed successfully! Results and figures saved to: {OUTPUT_FOLDER}")
 
-############################
+# ============================================================
+# COPY & PASTE THIS AT THE END OF YOUR SCRIPT TO PLOT ALL METRICS
+# ============================================================
 
 fig, (ax1, ax2) = plt.subplots(nrows=2, ncols=1, figsize=(12, 10))
 
